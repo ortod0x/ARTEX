@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryState } from "@/hooks/use-query-state";
+
 import * as React from "react";
 
 import {
@@ -28,6 +30,11 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import {
+  OPENAI_COMPATIBLE_BASE_PLACEHOLDER,
+  OPENAI_COMPATIBLE_PRESET,
+  openAICompatiblePresetSelected,
+} from "@/lib/openai-compatible";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -337,6 +344,10 @@ function ProfileSheet({
   const isNew = !profile;
   const [name, setName] = React.useState("");
   const [format, setFormat] = React.useState<ProfileFormat>("anthropic");
+  // The "Custom OpenAI-compatible" preset. UI-only: it selects the openai
+  // format and the expected base-URL shape, and is never stored, so it is
+  // re-derived from the saved base URL when a profile reopens.
+  const [compatPreset, setCompatPreset] = React.useState(false);
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
   const [proxy, setProxy] = React.useState("");
@@ -345,6 +356,7 @@ function ProfileSheet({
   const [rps, setRps] = React.useState("0");
   const [rpm, setRpm] = React.useState("0");
   const [cw, setCw] = React.useState("0"); // context window (K tokens); 0 = default 200K
+  const [prices, setPrices] = React.useState({ input: "0", output: "0", cacheRead: "0", cacheWrite: "0" }); // EUR per 1M tokens; 0 = unset
   const [thinkingType, setThinkingType] = React.useState(NONE);
   const [effort, setEffort] = React.useState(NONE);
   const [priority, setPriority] = React.useState("0"); // pool order; higher = tried earlier
@@ -374,12 +386,19 @@ function ProfileSheet({
         ? profile.format
         : "anthropic",
     );
+    setCompatPreset(openAICompatiblePresetSelected(profile?.format, profile?.base_url));
     setModel(profile?.model ?? "");
     setBaseUrl(profile?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile?.rate_per_minute ?? 0));
     setCw(String(profile?.context_window_k ?? 0));
+    setPrices({
+      input: String(profile?.price_input_per_m ?? 0),
+      output: String(profile?.price_output_per_m ?? 0),
+      cacheRead: String(profile?.price_cache_read_per_m ?? 0),
+      cacheWrite: String(profile?.price_cache_write_per_m ?? 0),
+    });
     setThinkingType(fromStore(profile?.thinking_type));
     setEffort(fromStore(profile?.reasoning_effort));
     setPriority(String(profile?.priority ?? 0));
@@ -449,6 +468,8 @@ function ProfileSheet({
         sessionHeaderKey.trim(),
         userAgent.trim(),
         customHeaders,
+        // Test with the output-cap key the profile would actually send (OpenAI reasoning models reject max_tokens).
+        format === "openai" ? toStore(maxTokensField) : "",
       );
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
@@ -482,6 +503,10 @@ function ProfileSheet({
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
+        price_input_per_m: Math.max(0, Number(prices.input) || 0),
+        price_output_per_m: Math.max(0, Number(prices.output) || 0),
+        price_cache_read_per_m: Math.max(0, Number(prices.cacheRead) || 0),
+        price_cache_write_per_m: Math.max(0, Number(prices.cacheWrite) || 0),
         thinking_type: toStore(thinkingType),
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
@@ -525,6 +550,11 @@ function ProfileSheet({
   } else if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   }
+  if (compatPreset) {
+    // Shape only — no vendor host is prefilled, and an empty field still saves
+    // as an empty base URL.
+    basePlaceholder = OPENAI_COMPATIBLE_BASE_PLACEHOLDER;
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -561,7 +591,16 @@ function ProfileSheet({
             </div>
             <div className="grid gap-2">
               <Label>{t("Format")}</Label>
-              <Select value={format} onValueChange={(v) => setFormat(v as ProfileFormat)}>
+              <Select
+                value={compatPreset ? OPENAI_COMPATIBLE_PRESET : format}
+                onValueChange={(v) => {
+                  // The preset is not a wire format: it selects openai and is
+                  // remembered only for the placeholder and the hint below.
+                  const preset = v === OPENAI_COMPATIBLE_PRESET;
+                  setCompatPreset(preset);
+                  setFormat(preset ? "openai" : (v as ProfileFormat));
+                }}
+              >
                 <SelectTrigger>
                   <SelectValue placeholder={t("Select a format")} />
                 </SelectTrigger>
@@ -569,6 +608,7 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
                 </SelectContent>
@@ -658,6 +698,13 @@ function ProfileSheet({
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
             />
+            {compatPreset && (
+              <p className="text-muted-foreground text-xs">
+                End the base URL at <code className="font-mono">/v1</code> — the provider appends{" "}
+                <code className="font-mono">/chat/completions</code> itself. A full endpoint URL is accepted and
+                trimmed. Left empty, this profile uses OpenAI&apos;s public endpoint rather than your own.
+              </p>
+            )}
           </div>
 
           {format === "bedrock-gateway" && (
@@ -767,6 +814,32 @@ function ProfileSheet({
             {t(
               "Rate limits of 0 mean unlimited, shared across all agents. The context window is in K (thousand tokens); 0 = the 200K default, capped at 1000 (i.e. 1M). Setting it too high keeps compression from ever triggering.",
             )}
+          </p>
+
+          <div className="grid gap-4 sm:grid-cols-4">
+            {(
+              [
+                ["input", t("Input price")],
+                ["output", t("Output price")],
+                ["cacheRead", t("Cache read price")],
+                ["cacheWrite", t("Cache write price")],
+              ] as const
+            ).map(([key, label]) => (
+              <div key={key} className="grid gap-2">
+                <Label htmlFor={`p-price-${key}`}>{label}</Label>
+                <Input
+                  id={`p-price-${key}`}
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={prices[key]}
+                  onChange={(e) => setPrices((p) => ({ ...p, [key]: e.target.value }))}
+                />
+              </div>
+            ))}
+          </div>
+          <p className="-mt-2 text-muted-foreground text-xs">
+            {t("Optional. EUR per 1M tokens, used to compute the cost of this profile's token usage. 0 = not priced.")}
           </p>
 
           <div className="grid gap-3 rounded-lg border p-3">
@@ -928,6 +1001,7 @@ function ProfileSheet({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function LLMPage() {
+  const [tab, setTab] = useQueryState("tab", "profiles", ["profiles", "retry"]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
@@ -1020,7 +1094,7 @@ export default function LLMPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="profiles" className="flex-1">
+      <Tabs value={tab} onValueChange={setTab} className="flex-1">
         <TabsList>
           <TabsTrigger value="profiles">{t("Model profiles")}</TabsTrigger>
           <TabsTrigger value="retry">{t("Retry & backoff")}</TabsTrigger>
